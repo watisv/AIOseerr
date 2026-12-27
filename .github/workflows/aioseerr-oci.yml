@@ -1,0 +1,83 @@
+name: AIOSeerr stable OCI
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '28 4 * * 2,5'
+  push:
+    branches: [develop, aioseerr-oci]
+    paths:
+      - '.github/workflows/aioseerr-oci.yml'
+      - 'patches/aioseerr-jellyfin.patch'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aioseerr-stable-oci
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'watisv/AIOseerr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the latest stable upstream release and apply the patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/seerr-team/seerr/releases/latest --jq .tag_name)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git init -q upstream
+          git -C upstream fetch --depth=1 https://github.com/seerr-team/seerr.git "refs/tags/$tag"
+          git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream apply --check "$GITHUB_WORKSPACE/patches/aioseerr-jellyfin.patch"
+          git -C upstream apply "$GITHUB_WORKSPACE/patches/aioseerr-jellyfin.patch"
+          printf 'SEERR_VERSION=%s\nSEERR_COMMIT=%s\n' "$tag" "$(git -C upstream rev-parse HEAD)" >> "$GITHUB_ENV"
+          printf 'PATCH_ID=%s\n' "$(git hash-object patches/aioseerr-jellyfin.patch)" >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@v6.0.10
+        with:
+          package_json_file: upstream/package.json
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version-file: upstream/package.json
+      - name: Run regression tests
+        working-directory: upstream
+        env:
+          CYPRESS_INSTALL_BINARY: '0'
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm exec tsc -p server/tsconfig.json --noEmit
+          node server/test/index.mts --test-reporter=tap | tee "$RUNNER_TEMP/aioseerr-tests.tap"
+          awk '/^# tests [1-9][0-9]*$/ {tests=$3} /^# pass [0-9]+$/ {pass=$3} /^# fail 0$/ {ok=1} END {exit !(ok && tests && tests == pass)}' "$RUNNER_TEMP/aioseerr-tests.tap"
+      - uses: docker/setup-buildx-action@v4.3.0
+      - uses: docker/login-action@v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and publish the patched OCI image
+        uses: docker/build-push-action@v7.3.0
+        with:
+          context: upstream
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/watisv/aioseerr:stable
+            ghcr.io/watisv/aioseerr:${{ env.SEERR_VERSION }}-${{ env.PATCH_ID }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/watisv/AIOseerr
+            org.opencontainers.image.version=${{ env.SEERR_VERSION }}
+            org.opencontainers.image.revision=${{ env.SEERR_COMMIT }}
+          build-args: COMMIT_TAG=${{ env.SEERR_COMMIT }}
+          cache-from: type=gha,scope=aioseerr-stable
+          cache-to: type=gha,mode=max,scope=aioseerr-stable

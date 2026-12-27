@@ -1,0 +1,910 @@
+diff --git a/seerr-api.yml b/seerr-api.yml
+index 24b825c7..6d509843 100644
+--- a/seerr-api.yml
++++ b/seerr-api.yml
+@@ -4099,10 +4099,22 @@ paths:
+                   type: string
+                 hostname:
+                   type: string
++                port:
++                  type: integer
++                  minimum: 1
++                  maximum: 65535
++                urlBase:
++                  type: string
++                useSsl:
++                  type: boolean
+                 email:
+                   type: string
+                 serverType:
+                   type: number
++                apiKey:
++                  type: string
++                  writeOnly: true
++                  description: Optional pre-created media-server API key for initial setup. When present, Seerr validates and uses it instead of creating its own.
+               required:
+                 - username
+                 - password
+diff --git a/server/api/jellyfin.ts b/server/api/jellyfin.ts
+index 0ddccb85..203b4991 100644
+--- a/server/api/jellyfin.ts
++++ b/server/api/jellyfin.ts
+@@ -147,7 +147,8 @@ class JellyfinAPI extends ExternalAPI {
+   constructor(
+     jellyfinHost: string,
+     authToken?: string | null,
+-    deviceId?: string | null
++    deviceId?: string | null,
++    timeout?: number
+   ) {
+     const settings = getSettings();
+     const safeDeviceId =
+@@ -169,6 +170,7 @@ class JellyfinAPI extends ExternalAPI {
+       jellyfinHost,
+       {},
+       {
++        timeout,
+         headers: {
+           Authorization: authHeaderVal,
+           'Content-Type': 'application/json',
+diff --git a/server/api/plextv.ts b/server/api/plextv.ts
+index b2f0365c..92137c72 100644
+--- a/server/api/plextv.ts
++++ b/server/api/plextv.ts
+@@ -191,11 +191,12 @@ async function mapWithConcurrency<T, R>(
+ class PlexTvAPI extends ExternalAPI {
+   private authToken: string;
+ 
+-  constructor(authToken: string) {
++  constructor(authToken: string, timeout?: number) {
+     super(
+       'https://plex.tv',
+       {},
+       {
++        timeout,
+         headers: {
+           'X-Plex-Token': authToken,
+           'Content-Type': 'application/json',
+diff --git a/server/routes/auth.test.ts b/server/routes/auth.test.ts
+index d787165c..66630aee 100644
+--- a/server/routes/auth.test.ts
++++ b/server/routes/auth.test.ts
+@@ -1,5 +1,6 @@
+ import assert from 'node:assert/strict';
+-import { before, beforeEach, describe, it, mock } from 'node:test';
++import { createServer } from 'node:http';
++import { afterEach, before, beforeEach, describe, it, mock } from 'node:test';
+ 
+ import JellyfinAPI from '@server/api/jellyfin';
+ import { ApiErrorCode } from '@server/constants/error';
+@@ -7,6 +8,7 @@ import { MediaServerType } from '@server/constants/server';
+ import { UserType } from '@server/constants/user';
+ import { getRepository } from '@server/datasource';
+ import { User } from '@server/entity/User';
++import { scheduledJobs } from '@server/job/schedule';
+ import PreparedEmail from '@server/lib/email';
+ import ImageProxy from '@server/lib/imageproxy';
+ import { getSettings } from '@server/lib/settings';
+@@ -21,6 +23,7 @@ import { ApiError } from '@server/types/error';
+ import axios from 'axios';
+ import type { Express } from 'express';
+ import express from 'express';
++import * as OpenApiValidator from 'express-openapi-validator';
+ import session from 'express-session';
+ import request from 'supertest';
+ import authRoutes from './auth';
+@@ -106,7 +109,7 @@ const getImageMock = mock.method(
+ 
+ let app: Express;
+ 
+-function createApp() {
++function createApp(validateApi = false) {
+   const app = express();
+   app.use(express.json());
+   app.use(
+@@ -116,8 +119,16 @@ function createApp() {
+       saveUninitialized: false,
+     })
+   );
++  if (validateApi) {
++    app.use(
++      OpenApiValidator.middleware({
++        apiSpec: 'seerr-api.yml',
++        validateRequests: true,
++      })
++    );
++  }
+   app.use(checkUser);
+-  app.use('/auth', authRoutes);
++  app.use(validateApi ? '/api/v1/auth' : '/auth', authRoutes);
+   // Error handler matching how next({ status, message }) calls are handled
+   app.use(
+     (
+@@ -165,6 +176,320 @@ function configureJellyfin() {
+   settings.jellyfin.urlBase = '';
+ }
+ 
++describe('POST /auth/jellyfin manual setup', () => {
++  afterEach(() => {
++    scheduledJobs.splice(0).forEach(({ job }) => job.cancel());
++  });
++
++  it('rejects a key whose administrator does not match the signed-in profile', async (t) => {
++    const settings = getSettings();
++    settings.main.mediaServerType = MediaServerType.NOT_CONFIGURED;
++    settings.jellyfin.ip = '';
++    settings.jellyfin.apiKey = '';
++    const users = getRepository(User);
++    await users.clear();
++    t.mock.method(JellyfinAPI.prototype, 'login', async () => ({
++      ...defaultAuthenticateResponse,
++    }));
++    t.mock.method(JellyfinAPI.prototype, 'getSystemInfo', async () => ({
++      Id: 'server-1',
++      ServerName: 'AIOStreams',
++    }));
++    t.mock.method(JellyfinAPI.prototype, 'getUsers', async () => ({
++      users: [
++        {
++          ...defaultAuthenticateResponse.User,
++          Id: 'another-profile',
++          Policy: { IsAdministrator: true },
++        },
++      ],
++    }));
++
++    const res = await request(app).post('/auth/jellyfin').send({
++      username: 'configuration-alias/profile',
++      password: 'test-password',
++      hostname: 'localhost',
++      serverType: MediaServerType.JELLYFIN,
++      apiKey: 'manual-test-key',
++    });
++
++    assert.equal(res.status, 403);
++    assert.equal(res.body.message, ApiErrorCode.NotAdmin);
++    assert.equal(await users.count(), 0);
++    assert.equal(settings.main.mediaServerType, MediaServerType.NOT_CONFIGURED);
++    assert.equal(settings.jellyfin.apiKey, '');
++  });
++
++  it('leaves setup unconfigured when the supplied API key is rejected', async (t) => {
++    const settings = getSettings();
++    settings.main.mediaServerType = MediaServerType.NOT_CONFIGURED;
++    settings.jellyfin.ip = '';
++    settings.jellyfin.apiKey = '';
++    const users = getRepository(User);
++    await users.clear();
++    t.mock.method(JellyfinAPI.prototype, 'login', async () => ({
++      ...defaultAuthenticateResponse,
++    }));
++    t.mock.method(JellyfinAPI.prototype, 'getSystemInfo', async () => {
++      throw new ApiError(401, ApiErrorCode.InvalidAuthToken);
++    });
++    const createKey = t.mock.method(
++      JellyfinAPI.prototype,
++      'createApiToken',
++      async () => 'unused-test-key'
++    );
++
++    const res = await request(app).post('/auth/jellyfin').send({
++      username: 'configuration-alias',
++      password: 'test-password',
++      hostname: 'localhost',
++      serverType: MediaServerType.JELLYFIN,
++      apiKey: 'rejected-test-key',
++    });
++
++    assert.equal(res.status, 401);
++    assert.equal(res.body.message, ApiErrorCode.InvalidAuthToken);
++    assert.ok(!res.text.includes('rejected-test-key'));
++    assert.equal(createKey.mock.callCount(), 0);
++    assert.equal(await users.count(), 0);
++    assert.equal(settings.main.mediaServerType, MediaServerType.NOT_CONFIGURED);
++    assert.equal(settings.jellyfin.apiKey, '');
++  });
++
++  const setupPayload = {
++    username: 'configuration-alias',
++    password: 'test-password',
++    hostname: 'localhost',
++    port: 3000,
++    urlBase: '/jellyfin',
++    serverType: MediaServerType.JELLYFIN,
++    apiKey: 'manual-test-key',
++  };
++
++  async function resetManualSetup() {
++    const settings = getSettings();
++    settings.main.mediaServerType = MediaServerType.NOT_CONFIGURED;
++    settings.jellyfin.ip = '';
++    settings.jellyfin.apiKey = '';
++    await getRepository(User).clear();
++    return settings;
++  }
++
++  it('rejects a second setup while the first is verifying the server', async (t) => {
++    const settings = await resetManualSetup();
++    t.mock.method(settings, 'save', async () => undefined);
++    t.mock.method(JellyfinAPI.prototype, 'login', async () => ({
++      ...defaultAuthenticateResponse,
++    }));
++    const entered = Promise.withResolvers<void>();
++    const release = Promise.withResolvers<void>();
++    t.mock.method(JellyfinAPI.prototype, 'getSystemInfo', async () => {
++      entered.resolve();
++      await release.promise;
++      return { Id: 'server-1', ServerName: 'AIOStreams' };
++    });
++    t.mock.method(JellyfinAPI.prototype, 'getUsers', async () => ({
++      users: [
++        {
++          ...defaultAuthenticateResponse.User,
++          Policy: { IsAdministrator: true },
++        },
++      ],
++    }));
++    const first = request(app)
++      .post('/auth/jellyfin')
++      .send(setupPayload)
++      .then((res) => res);
++    try {
++      await entered.promise;
++      const second = await request(app)
++        .post('/auth/jellyfin')
++        .send({ ...setupPayload, apiKey: 'second-test-key' })
++        .timeout(1000);
++      assert.equal(second.status, 409);
++    } finally {
++      release.resolve();
++      assert.equal((await first).status, 200);
++    }
++    assert.equal(settings.jellyfin.apiKey, setupPayload.apiKey);
++  });
++
++  it('allows a retry after saving settings fails without keeping an owner row', async (t) => {
++    const settings = await resetManualSetup();
++    const save = t.mock.method(settings, 'save', async () => undefined);
++    save.mock.mockImplementationOnce(async () => {
++      throw new Error('Failed to write settings');
++    });
++    t.mock.method(JellyfinAPI.prototype, 'login', async () => ({
++      ...defaultAuthenticateResponse,
++    }));
++    t.mock.method(JellyfinAPI.prototype, 'getSystemInfo', async () => ({
++      Id: 'server-1',
++      ServerName: 'AIOStreams',
++    }));
++    t.mock.method(JellyfinAPI.prototype, 'getUsers', async () => ({
++      users: [
++        {
++          ...defaultAuthenticateResponse.User,
++          Policy: { IsAdministrator: true },
++        },
++      ],
++    }));
++    assert.equal(
++      (await request(app).post('/auth/jellyfin').send(setupPayload)).status,
++      500
++    );
++    assert.equal(await getRepository(User).count(), 0);
++    assert.equal(settings.main.mediaServerType, MediaServerType.NOT_CONFIGURED);
++    assert.equal(settings.jellyfin.apiKey, '');
++    assert.equal(
++      (await request(app).post('/auth/jellyfin').send(setupPayload)).status,
++      200
++    );
++  });
++
++  it('rejects an upstream login without a profile ID before probing the API key', async (t) => {
++    await resetManualSetup();
++    t.mock.method(JellyfinAPI.prototype, 'login', async () => ({
++      ...defaultAuthenticateResponse,
++      User: { ...defaultAuthenticateResponse.User, Id: undefined },
++    }));
++    const probe = t.mock.method(
++      JellyfinAPI.prototype,
++      'getSystemInfo',
++      async () => ({
++        Id: 'server-1',
++        ServerName: 'AIOStreams',
++      })
++    );
++    assert.equal(
++      (await request(app).post('/auth/jellyfin').send(setupPayload)).status,
++      403
++    );
++    assert.equal(probe.mock.callCount(), 0);
++    assert.equal(await getRepository(User).count(), 0);
++  });
++
++  it('uses the manual key on both upstream HTTP probes behind OpenAPI validation', async (t) => {
++    const settings = await resetManualSetup();
++    t.mock.method(settings, 'save', async () => undefined);
++    const calls: { path: string; manualKey: boolean }[] = [];
++    const upstream = createServer((req, res) => {
++      const path = req.url ?? '';
++      const manualKey =
++        req.headers.authorization?.includes(`Token="${setupPayload.apiKey}"`) ??
++        false;
++      calls.push({ path, manualKey });
++      req.resume();
++      res.setHeader('Content-Type', 'application/json');
++      if (
++        path === '/jellyfin/Users/AuthenticateByName' &&
++        req.method === 'POST'
++      ) {
++        res.end(JSON.stringify(defaultAuthenticateResponse));
++      } else if (path === '/jellyfin/System/Info' && manualKey) {
++        res.end(JSON.stringify({ Id: 'server-1', ServerName: 'AIOStreams' }));
++      } else if (path === '/jellyfin/Users' && manualKey) {
++        res.end(
++          JSON.stringify([
++            {
++              ...defaultAuthenticateResponse.User,
++              Policy: { IsAdministrator: true },
++            },
++          ])
++        );
++      } else {
++        res.statusCode = 401;
++        res.end('{}');
++      }
++    });
++    await new Promise<void>((resolve, reject) => {
++      upstream.once('error', reject);
++      upstream.listen(0, '127.0.0.1', resolve);
++    });
++    t.after(
++      () =>
++        new Promise<void>((resolve, reject) => {
++          upstream.close((error) => (error ? reject(error) : resolve()));
++        })
++    );
++    const address = upstream.address();
++    assert.ok(address && typeof address !== 'string');
++    axiosHeadMock.mock.resetCalls();
++    const res = await request(createApp(true))
++      .post('/api/v1/auth/jellyfin')
++      .send({
++        ...setupPayload,
++        hostname: '127.0.0.1',
++        port: address.port,
++        useSsl: false,
++      });
++    assert.equal(res.status, 200, res.body.message);
++    assert.equal(axiosHeadMock.mock.callCount(), 0);
++    assert.deepEqual(calls, [
++      { path: '/jellyfin/Users/AuthenticateByName', manualKey: false },
++      { path: '/jellyfin/System/Info', manualKey: true },
++      { path: '/jellyfin/Users', manualKey: true },
++    ]);
++  });
++
++  it('uses a supplied key to set up an AIOStreams owner without creating a key', async (t) => {
++    const settings = getSettings();
++    settings.main.mediaServerType = MediaServerType.NOT_CONFIGURED;
++    settings.jellyfin.ip = '';
++    settings.jellyfin.apiKey = '';
++    await getRepository(User).clear();
++    const save = t.mock.method(settings, 'save', async () => undefined);
++    const login = t.mock.method(JellyfinAPI.prototype, 'login', async () => ({
++      ...defaultAuthenticateResponse,
++    }));
++    const keyProbe = t.mock.method(
++      JellyfinAPI.prototype,
++      'getSystemInfo',
++      async () => ({ Id: 'server-1', ServerName: 'AIOStreams' })
++    );
++    t.mock.method(JellyfinAPI.prototype, 'getUsers', async () => ({
++      users: [
++        {
++          ...defaultAuthenticateResponse.User,
++          Policy: { IsAdministrator: true },
++        },
++      ],
++    }));
++    const createKey = t.mock.method(
++      JellyfinAPI.prototype,
++      'createApiToken',
++      async () => {
++        throw new Error('POST /Auth/Keys is unsupported');
++      }
++    );
++
++    const agent = request.agent(app);
++    const res = await agent.post('/auth/jellyfin').send({
++      username: 'configuration-alias',
++      password: 'test-password',
++      hostname: 'localhost',
++      port: 3000,
++      urlBase: '/jellyfin',
++      useSsl: false,
++      email: 'owner@example.test',
++      serverType: MediaServerType.JELLYFIN,
++      apiKey: 'manual-test-key',
++    });
++
++    assert.equal(res.status, 200);
++    assert.equal(login.mock.callCount(), 1);
++    assert.equal(keyProbe.mock.callCount(), 1);
++    assert.equal(createKey.mock.callCount(), 0);
++    assert.equal(save.mock.callCount(), 1);
++    assert.equal(settings.jellyfin.apiKey, 'manual-test-key');
++    assert.equal(settings.jellyfin.urlBase, '/jellyfin');
++    assert.equal(settings.jellyfin.name, 'AIOStreams');
++    assert.ok(!res.text.includes('manual-test-key'));
++    assert.equal((await agent.get('/auth/me')).status, 200);
++  });
++});
++
+ describe('POST /auth/jellyfin/quickconnect/initiate', () => {
+   beforeEach(() => {
+     initiateQCMock.mock.resetCalls();
+diff --git a/server/routes/auth.ts b/server/routes/auth.ts
+index f7185e2b..28fbc008 100644
+--- a/server/routes/auth.ts
++++ b/server/routes/auth.ts
+@@ -15,6 +15,7 @@ import { ApiError } from '@server/types/error';
+ import { getAppVersion } from '@server/utils/appVersion';
+ import { getHostname } from '@server/utils/getHostname';
+ import axios from 'axios';
++import type { NextFunction, Request, Response } from 'express';
+ import { Router } from 'express';
+ import net from 'net';
+ import validator from 'validator';
+@@ -22,6 +23,31 @@ import { z } from 'zod';
+ 
+ const authRoutes = Router();
+ 
++const MEDIA_SERVER_SETUP_TIMEOUT_MS = 10_000;
++let mediaServerSetupInProgress = false;
++const mediaServerSetupTimeout = () =>
++  mediaServerSetupInProgress ? MEDIA_SERVER_SETUP_TIMEOUT_MS : undefined;
++function guardMediaServerSetup(
++  handler: (req: Request, res: Response, next: NextFunction) => Promise<unknown>
++) {
++  return async (req: Request, res: Response, next: NextFunction) => {
++    if (mediaServerSetupInProgress) {
++      return res
++        .status(409)
++        .json({ message: 'Media server setup is in progress.' });
++    }
++    const initialSetup =
++      getSettings().main.mediaServerType === MediaServerType.NOT_CONFIGURED ||
++      !!req.body?.hostname;
++    if (initialSetup) mediaServerSetupInProgress = true;
++    try {
++      return await handler(req, res, next);
++    } finally {
++      if (initialSetup) mediaServerSetupInProgress = false;
++    }
++  };
++}
++
+ export const quickConnectSecret = z.object({
+   secret: z
+     .string()
+@@ -66,7 +92,7 @@ authRoutes.get('/me', isAuthenticated(), async (req, res) => {
+   });
+ });
+ 
+-authRoutes.post('/plex', async (req, res, next) => {
++async function signInWithPlex(req: Request, res: Response, next: NextFunction) {
+   const settings = getSettings();
+   const userRepository = getRepository(User);
+   const body = req.body as { authToken?: string };
+@@ -87,7 +113,7 @@ authRoutes.post('/plex', async (req, res, next) => {
+   }
+   try {
+     // First we need to use this auth token to get the user's email from plex.tv
+-    const plextv = new PlexTvAPI(body.authToken);
++    const plextv = new PlexTvAPI(body.authToken, mediaServerSetupTimeout());
+     const account = await plextv.getUser();
+ 
+     // Next let's see if the user already exists
+@@ -120,7 +146,10 @@ authRoutes.post('/plex', async (req, res, next) => {
+         select: { id: true, plexToken: true, plexId: true, email: true },
+         where: { id: 1 },
+       });
+-      const mainPlexTv = new PlexTvAPI(mainUser.plexToken ?? '');
++      const mainPlexTv = new PlexTvAPI(
++        mainUser.plexToken ?? '',
++        mediaServerSetupTimeout()
++      );
+ 
+       if (!account.id) {
+         logger.error('Plex ID was missing from Plex.tv response', {
+@@ -246,13 +275,19 @@ authRoutes.post('/plex', async (req, res, next) => {
+       message: 'Unable to authenticate.',
+     });
+   }
+-});
++}
++
++authRoutes.post('/plex', guardMediaServerSetup(signInWithPlex));
+ 
+ function getUserAvatarUrl(user: User): string {
+   return `/avatarproxy/${user.jellyfinUserId}?v=${user.avatarVersion}`;
+ }
+ 
+-authRoutes.post('/jellyfin', async (req, res, next) => {
++async function signInWithJellyfin(
++  req: Request,
++  res: Response,
++  next: NextFunction
++) {
+   const settings = getSettings();
+   const userRepository = getRepository(User);
+   const body = req.body as {
+@@ -264,6 +299,7 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+     useSsl?: boolean;
+     email?: string;
+     serverType?: number;
++    apiKey?: string;
+   };
+ 
+   //Make sure jellyfin login is enabled, but only if jellyfin && Emby is not already configured
+@@ -288,17 +324,36 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+     return res.status(500).json({ error: 'No hostname provided.' });
+   }
+ 
+-  try {
+-    const hostname =
+-      settings.jellyfin.ip !== ''
+-        ? getHostname()
+-        : getHostname({
+-            useSsl: body.useSsl,
+-            ip: body.hostname,
+-            port: body.port,
+-            urlBase: body.urlBase,
+-          });
++  const manualKey = z
++    .string()
++    .trim()
++    .regex(/^[A-Za-z0-9._~+/=-]{1,4096}$/)
++    .optional()
++    .safeParse(body.apiKey);
++  if (!manualKey.success) {
++    return next({ status: 400, message: ApiErrorCode.InvalidAuthToken });
++  }
+ 
++  if (
++    manualKey.data !== undefined &&
++    (settings.main.mediaServerType !== MediaServerType.NOT_CONFIGURED ||
++      settings.jellyfin.ip !== '' ||
++      (req.user?.id !== 1 && (await userRepository.count()) !== 0))
++  ) {
++    return next({ status: 403, message: ApiErrorCode.NotAdmin });
++  }
++
++  const hostname =
++    settings.jellyfin.ip !== ''
++      ? getHostname()
++      : getHostname({
++          useSsl: body.useSsl ?? false,
++          ip: body.hostname,
++          port: body.port ?? 8096,
++          urlBase: body.urlBase ?? '',
++        });
++
++  try {
+     // Try to find deviceId that corresponds to jellyfin user, else generate a new one
+     let user = await userRepository.findOne({
+       where: { jellyfinUsername: body.username },
+@@ -316,7 +371,13 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+     }
+ 
+     // First we need to attempt to log the user in to jellyfin
+-    const jellyfinserver = new JellyfinAPI(hostname ?? '', undefined, deviceId);
++    const timeout = mediaServerSetupTimeout();
++    const jellyfinserver = new JellyfinAPI(
++      hostname,
++      undefined,
++      deviceId,
++      timeout
++    );
+ 
+     const ip = req.ip;
+     let clientIp;
+@@ -334,29 +395,75 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+       body.password,
+       clientIp
+     );
++    if (typeof account?.User?.Id !== 'string' || !account.User.Id.trim()) {
++      throw new ApiError(403, ApiErrorCode.InvalidCredentials);
++    }
+ 
+     // Next let's see if the user already exists
+     user = await userRepository.findOne({
+       where: { jellyfinUserId: account.User.Id },
+     });
+ 
++    let completedSetup = false;
+     const missingAdminUser = !user && !(await userRepository.count());
+     if (
+       missingAdminUser ||
+       settings.main.mediaServerType === MediaServerType.NOT_CONFIGURED
+     ) {
+-      // Check if user is admin on jellyfin
+-      if (account.User.Policy.IsAdministrator === false) {
+-        throw new ApiError(403, ApiErrorCode.NotAdmin);
+-      }
+-
++      const { serverType } = body;
+       if (
+-        body.serverType !== MediaServerType.JELLYFIN &&
+-        body.serverType !== MediaServerType.EMBY
++        serverType !== MediaServerType.JELLYFIN &&
++        serverType !== MediaServerType.EMBY
+       ) {
+         throw new ApiError(500, ApiErrorCode.NoAdminUser);
+       }
+-      settings.main.mediaServerType = body.serverType;
++
++      let apiKey: string;
++      let serverName: string;
++      if (manualKey.data !== undefined) {
++        const jellyfinClient = new JellyfinAPI(
++          hostname,
++          manualKey.data,
++          deviceId,
++          timeout
++        );
++        const info = await jellyfinClient.getSystemInfo();
++        if (
++          !info?.Id ||
++          info.Id !== account.User.ServerId ||
++          !info.ServerName
++        ) {
++          throw new ApiError(400, ApiErrorCode.InvalidAuthToken);
++        }
++
++        // AIOStreams reports its owner as admin only in the API-key context.
++        // The authenticated login must be the same admin the key can see.
++        const { users } = await jellyfinClient.getUsers();
++        if (
++          !Array.isArray(users) ||
++          !users.some(
++            (candidate) =>
++              candidate.Id === account.User.Id &&
++              candidate.Policy?.IsAdministrator === true
++          )
++        ) {
++          throw new ApiError(403, ApiErrorCode.NotAdmin);
++        }
++        apiKey = manualKey.data;
++        serverName = info.ServerName;
++      } else {
++        if (account.User.Policy.IsAdministrator !== true) {
++          throw new ApiError(403, ApiErrorCode.NotAdmin);
++        }
++        const jellyfinClient = new JellyfinAPI(
++          hostname,
++          account.AccessToken,
++          deviceId,
++          timeout
++        );
++        apiKey = await jellyfinClient.createApiToken('Seerr');
++        serverName = await jellyfinserver.getServerName();
++      }
+ 
+       if (missingAdminUser) {
+         logger.info(
+@@ -385,8 +492,6 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+               : UserType.EMBY,
+         });
+         user.avatar = getUserAvatarUrl(user);
+-
+-        await userRepository.save(user);
+       } else {
+         logger.info(
+           'Sign-in attempt from Jellyfin user with access to the media server; editing admin user for Seerr',
+@@ -416,28 +521,44 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+           body.serverType === MediaServerType.JELLYFIN
+             ? UserType.JELLYFIN
+             : UserType.EMBY;
+-
+-        await userRepository.save(user);
+       }
+ 
+-      // Create an API key on Jellyfin from this admin user
+-      const jellyfinClient = new JellyfinAPI(
+-        hostname,
+-        account.AccessToken,
+-        deviceId
+-      );
+-      const apiKey = await jellyfinClient.createApiToken('Seerr');
+-
+-      const serverName = await jellyfinserver.getServerName();
+-
+-      settings.jellyfin.name = serverName;
+-      settings.jellyfin.serverId = account.User.ServerId;
+-      settings.jellyfin.ip = body.hostname ?? '';
+-      settings.jellyfin.port = body.port ?? 8096;
+-      settings.jellyfin.urlBase = body.urlBase ?? '';
+-      settings.jellyfin.useSsl = body.useSsl ?? false;
+-      settings.jellyfin.apiKey = apiKey;
+-      await settings.save();
++      const previousType = settings.main.mediaServerType;
++      const previousJellyfin = { ...settings.jellyfin };
++      let settingsSaved = false;
++      const owner = user;
++      try {
++        await userRepository.manager.transaction(async (manager) => {
++          const repository = manager.getRepository(User);
++          if (missingAdminUser) {
++            if (await repository.count()) {
++              throw new ApiError(403, ApiErrorCode.NotAdmin);
++            }
++            await repository.insert(owner);
++          } else {
++            await repository.save(owner);
++          }
++          settings.main.mediaServerType = serverType;
++          Object.assign(settings.jellyfin, {
++            name: serverName,
++            serverId: account.User.ServerId,
++            ip: body.hostname ?? '',
++            port: body.port ?? 8096,
++            urlBase: body.urlBase ?? '',
++            useSsl: body.useSsl ?? false,
++            apiKey,
++          });
++          await settings.save();
++          settingsSaved = true;
++        });
++      } catch (error) {
++        settings.main.mediaServerType = previousType;
++        Object.assign(settings.jellyfin, previousJellyfin);
++        // If the file was written but the database commit failed, restore it too.
++        if (settingsSaved) await settings.save();
++        throw error;
++      }
++      completedSetup = true;
+       startJobs();
+     }
+     // User already exists, let's update their information
+@@ -511,7 +632,8 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+       await userRepository.save(user);
+     }
+ 
+-    if (user && user.jellyfinUserId) {
++    // Avatar refresh can fetch an image; don't wait for it during setup.
++    if (!completedSetup && user && user.jellyfinUserId) {
+       try {
+         const { changed } = await checkAvatarChanged(user);
+ 
+@@ -604,6 +726,9 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+           message: e.errorCode,
+         });
+ 
++      case ApiErrorCode.InvalidAuthToken:
++        return next({ status: e.statusCode, message: e.errorCode });
++
+       case ApiErrorCode.NotAdmin:
+         logger.warn(
+           'Failed sign-in attempt from user without admin permissions',
+@@ -644,7 +769,9 @@ authRoutes.post('/jellyfin', async (req, res, next) => {
+         });
+     }
+   }
+-});
++}
++
++authRoutes.post('/jellyfin', guardMediaServerSetup(signInWithJellyfin));
+ 
+ authRoutes.post('/jellyfin/quickconnect/initiate', async (req, res, next) => {
+   const settings = getSettings();
+diff --git a/src/components/Setup/JellyfinSetup.tsx b/src/components/Setup/JellyfinSetup.tsx
+index c6b259f7..a78ceb4d 100644
+--- a/src/components/Setup/JellyfinSetup.tsx
++++ b/src/components/Setup/JellyfinSetup.tsx
+@@ -46,6 +46,11 @@ const messages = defineMessages('components.Login', {
+   back: 'Go back',
+   urlBaseHelp:
+     'If you set a Base URL in Jellyfin (Dashboard > Networking), enter it here (e.g. /jellyfin). Leave blank otherwise.',
++  setupApiKey: 'Existing API key (optional)',
++  setupApiKeyHelp:
++    'Enter a key you created on your media server. Leave blank to let Seerr create one. For AIOStreams, use Setup → Connect → API keys and sign in as the configuration owner.',
++  setupApiKeyError:
++    'The API key was rejected. Check that it belongs to this server and is still valid.',
+ });
+ 
+ interface JellyfinSetupProps {
+@@ -78,9 +83,11 @@ function JellyfinSetup({
+         mediaServerFormatValues
+       )
+     ),
+-    port: Yup.number().required(
+-      intl.formatMessage(messages.validationPortRequired)
+-    ),
++    port: Yup.number()
++      .integer(intl.formatMessage(messages.validationPortRequired))
++      .min(1, intl.formatMessage(messages.validationPortRequired))
++      .max(65535, intl.formatMessage(messages.validationPortRequired))
++      .required(intl.formatMessage(messages.validationPortRequired)),
+     urlBase: Yup.string()
+       .test(
+         'leading-slash',
+@@ -115,6 +122,7 @@ function JellyfinSetup({
+         useSsl: false,
+         urlBase: '',
+         email: '',
++        apiKey: '',
+       }}
+       validationSchema={LoginSchema}
+       onSubmit={async (values) => {
+@@ -123,11 +131,12 @@ function JellyfinSetup({
+             username: values.username,
+             password: values.password,
+             hostname: values.hostname,
+-            port: values.port,
++            port: Number(values.port),
+             useSsl: values.useSsl,
+             urlBase: values.urlBase,
+             email: values.email,
+             serverType: serverType,
++            apiKey: values.apiKey.trim() || undefined,
+           });
+         } catch (e) {
+           let errorMessage = messages.loginerror;
+@@ -136,6 +145,9 @@ function JellyfinSetup({
+             case ApiErrorCode.ConnectionError:
+               errorMessage = messages.invalidurlerror;
+               break;
++            case ApiErrorCode.InvalidAuthToken:
++              errorMessage = messages.setupApiKeyError;
++              break;
+             case ApiErrorCode.InvalidCredentials:
+               errorMessage = messages.credentialerror;
+               break;
+@@ -336,6 +348,20 @@ function JellyfinSetup({
+                 <div className="error">{errors.password}</div>
+               )}
+             </div>
++            <label htmlFor="apiKey" className="text-label mt-2">
++              {intl.formatMessage(messages.setupApiKey)}
++            </label>
++            <Field
++              id="apiKey"
++              name="apiKey"
++              type="password"
++              autoComplete="off"
++              aria-describedby="setupApiKeyHelp"
++              className="mt-1 w-full"
++            />
++            <p id="setupApiKeyHelp" className="mt-1 text-sm text-gray-400">
++              {intl.formatMessage(messages.setupApiKeyHelp)}
++            </p>
+           </div>
+           <div className="mt-8 border-t border-gray-700 pt-5">
+             <div className="flex flex-row-reverse justify-between">
+diff --git a/src/i18n/locale/de.json b/src/i18n/locale/de.json
+index 6dfd9e1c..26fed263 100644
+--- a/src/i18n/locale/de.json
++++ b/src/i18n/locale/de.json
+@@ -1278,6 +1278,9 @@
+   "components.TvDetails.watchlistDeleted": "<strong>{title}</strong> erfolgreich aus der Merkliste entfernt!",
+   "components.Login.back": "Zurück",
+   "components.Login.servertype": "Servertyp",
++  "components.Login.setupApiKey": "Vorhandener API-Schlüssel (optional)",
++  "components.Login.setupApiKeyError": "Der API-Schlüssel wurde abgelehnt. Prüfe, ob er zu diesem Server gehört und noch gültig ist.",
++  "components.Login.setupApiKeyHelp": "Gib einen Schlüssel ein, den du auf deinem Medienserver erstellt hast. Lass das Feld leer, wenn Seerr einen Schlüssel anlegen soll. In AIOStreams findest du die Schlüssel unter Setup → Connect → API keys. Melde dich als Inhaber der Konfiguration an.",
+   "components.Login.validationPortRequired": "Du musst einen gültigen Port angeben",
+   "components.Login.validationUrlBaseLeadingSlash": "Die URL-Basis muss mit einem Schrägstrich beginnen",
+   "components.Login.validationUrlBaseTrailingSlash": "Die URL-Basis darf nicht auf einem Slash enden",
+diff --git a/src/i18n/locale/en.json b/src/i18n/locale/en.json
+index 4a1a0eec..3bf3f7f5 100644
+--- a/src/i18n/locale/en.json
++++ b/src/i18n/locale/en.json
+@@ -280,6 +280,9 @@
+   "components.Login.saveFailed": "Something went wrong while saving.",
+   "components.Login.saving": "Adding…",
+   "components.Login.servertype": "Server Type",
++  "components.Login.setupApiKey": "Existing API key (optional)",
++  "components.Login.setupApiKeyError": "The API key was rejected. Check that it belongs to this server and is still valid.",
++  "components.Login.setupApiKeyHelp": "Enter a key you created on your media server. Leave blank to let Seerr create one. For AIOStreams, use Setup → Connect → API keys and sign in as the configuration owner.",
+   "components.Login.signin": "Sign In",
+   "components.Login.signingin": "Signing In…",
+   "components.Login.signinheader": "Sign in to continue",
